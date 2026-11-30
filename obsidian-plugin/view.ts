@@ -847,6 +847,17 @@ export class XBookmarksView extends ItemView {
     return 'captured';
   }
 
+  private async hasRequestTemplate(): Promise<boolean> {
+    if (!this.webview) return false;
+    try {
+      return await this.webview.executeJavaScript(
+        '(function(){ try { return !!(window.__xbsReqTemplate && window.__xbsReqTemplate.url); } catch(e){ return false; } })()'
+      ) as boolean;
+    } catch {
+      return false; // webview mid-navigation
+    }
+  }
+
   // Read the interceptor's end-of-list latch: did any Bookmarks response this run come back with
   // zero tweet entries (X's only "that's everything" signal)? Reset at the start of each run.
   private async sawEndOfList(): Promise<boolean> {
@@ -1694,6 +1705,12 @@ export class XBookmarksView extends ItemView {
       // allImportedCount: consecutive scroll iterations where all DOM-visible tweets are already imported.
       // Only used in incremental mode. Pre-loop capture excluded (it's not a scroll result).
       let allImportedCount = 0;
+      // The page's own Bookmarks request can arrive after tryApiCapture stops waiting for it (X's
+      // client is slow to issue it after a fresh load), and once the scroll loop is running every
+      // page it loads passes through the interceptor. Switch to the API walk the first time a
+      // template shows up — scroll capture can't prove the end of the list, so a run that never
+      // switched forces a full scan on every later sync.
+      let apiRetried = false;
 
       // Scroll loop
       while (true) {
@@ -1718,6 +1735,26 @@ export class XBookmarksView extends ItemView {
           this.updateToolbar();
           new Notice('Navigated away — bookmark capture cancelled.');
           return;
+        }
+
+        if (!apiRetried && await this.hasRequestTemplate()) {
+          apiRetried = true;
+          const lateStatus = await this.tryApiCapture(incrementalMode);
+          if (lateStatus === 'cancelled') {
+            await this.cleanup();
+            this.cancelRequested = false;
+            this.isScrolling = false;
+            if (overrideActiveThisRun && this.syncFromLastCheckbox) this.syncFromLastCheckbox.checked = this.incrementalMode;
+            this.updateToolbar();
+            if (!isBookmarksUrl(this.currentUrl)) new Notice('Navigated away — bookmark capture cancelled.');
+            return;
+          }
+          if (lateStatus === 'captured') {
+            this.captureSummary = `${this.captureSummary} (switched from scroll)`;
+            await this.finalizeCapture(overrideActiveThisRun, fullScanOverride);
+            return;
+          }
+          // 'fallback': the walk failed — carry on scrolling with what was collected so far.
         }
 
         // Reset flag before scroll so observer detects only new changes
@@ -1860,6 +1897,9 @@ export class XBookmarksView extends ItemView {
     // Read the end-of-list latch and the recorded bookmark order before cleanup, while the webview
     // is certainly still alive.
     const reachedEnd = await this.sawEndOfList();
+    if (this.captureSummary.startsWith('scroll') && await this.hasRequestTemplate()) {
+      this.captureSummary += ', template arrived late';
+    }
     const captureOrder = await this.readCaptureOrder();
     await this.cleanup();
     // Recover any bookmarks whose full body the API interceptor missed (X served only the
