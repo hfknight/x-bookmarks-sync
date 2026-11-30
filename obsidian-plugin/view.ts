@@ -59,6 +59,9 @@ export class XBookmarksView extends ItemView {
   // the end of the list)? Such a run proves nothing new about coverage, but doesn't disprove the
   // previous run's proof either — finalizeCapture uses it to leave coverageProven untouched.
   stoppedAtWaterline: boolean = false;
+  // Run-scoped: how this run's capture ended (API walk stop reason and page count, or the scroll
+  // fallback). Logged with the coverage verdict so a sync that keeps forcing full scans says why.
+  captureSummary: string = '';
   // Run-scoped: this run overrode the user's "Sync from last" choice, so the scan surface explains
   // why rather than showing the ordinary scanning label.
   showFullScanLabel: boolean = false;
@@ -217,12 +220,17 @@ export class XBookmarksView extends ItemView {
                     // For long tweets (X Premium), full body is in note_tweet, not legacy.full_text
                     var noteResult = obj.note_tweet && obj.note_tweet.note_tweet_results && obj.note_tweet.note_tweet_results.result;
                     var noteText = noteResult && noteResult.text;
-                    var text = String(noteText || (obj.legacy && (obj.legacy.full_text || obj.legacy.text)) || '');
+                    // X's Relay-based web client (seen Nov 2026) moved these out of legacy: full_text ->
+                    // details.full_text, entities.urls -> url_entities, media -> media_entities2.
+                    // Legacy names stay as fallbacks in case X serves both shapes during the rollout.
+                    var text = String(noteText || (obj.details && obj.details.full_text) || (obj.legacy && (obj.legacy.full_text || obj.legacy.text)) || '');
                     // Expand t.co -> real url and strip media links (mirrors expandLinks() in quoted.ts).
                     // note_tweet carries its own entity_set; legacy text uses legacy.entities.
                     var urlEnts = (noteText && noteResult.entity_set && noteResult.entity_set.urls)
+                      || obj.url_entities
                       || (obj.legacy && obj.legacy.entities && obj.legacy.entities.urls) || [];
-                    var mediaEnts = (obj.legacy && obj.legacy.extended_entities && obj.legacy.extended_entities.media)
+                    var mediaEnts = (obj.media_entities2 && obj.media_entities2.length && obj.media_entities2)
+                      || (obj.legacy && obj.legacy.extended_entities && obj.legacy.extended_entities.media)
                       || (obj.legacy && obj.legacy.entities && obj.legacy.entities.media) || [];
                     for (var ui = 0; ui < urlEnts.length; ui++) {
                       var ue = urlEnts[ui];
@@ -255,13 +263,11 @@ export class XBookmarksView extends ItemView {
                         if (artUrl) text = text.split(artUrl).join('').trim();
                       }
                     } catch (e) {}
-                    // Photo URLs + video/gif poster frames from extended_entities (preferred) or entities.media
+                    // Photo URLs + video/gif poster frames
                     var images = [];
                     var videoPosters = [];
                     try {
-                      var mediaArr = (obj.legacy && obj.legacy.extended_entities && obj.legacy.extended_entities.media)
-                        || (obj.legacy && obj.legacy.entities && obj.legacy.entities.media)
-                        || [];
+                      var mediaArr = mediaEnts;
                       for (var mi = 0; mi < mediaArr.length; mi++) {
                         var m = mediaArr[mi];
                         if (m && m.media_url_https) {
@@ -293,7 +299,7 @@ export class XBookmarksView extends ItemView {
                       if (articleCard && !prev.article) prev.article = articleCard;
                     }
                     // Flag bookmarks that embed a quoted tweet so the recovery pass folds it in.
-                    if (obj.quoted_status_result && window.__xbsApiCollected[id]) window.__xbsApiCollected[id].hasQuote = true;
+                    if ((obj.quoted_tweet_results || obj.quoted_status_result) && window.__xbsApiCollected[id]) window.__xbsApiCollected[id].hasQuote = true;
                   }
                 }
               } catch(e) {}
@@ -303,10 +309,10 @@ export class XBookmarksView extends ItemView {
                 if (obj[i] && typeof obj[i] === 'object') __xbsFindTweets(obj[i], depth + 1);
               }
             } else {
-              // Skip quoted_status_result: the embedded quoted tweet is folded into the parent's
+              // Skip the quote (quoted_tweet_results, formerly quoted_status_result): it is folded into the parent's
               // note (via syndication), never collected as a standalone bookmark.
               for (var k in obj) {
-                if (k === 'quoted_status_result') continue;
+                if (k === 'quoted_tweet_results' || k === 'quoted_status_result') continue;
                 if (obj[k] && typeof obj[k] === 'object') __xbsFindTweets(obj[k], depth + 1);
               }
             }
@@ -323,8 +329,10 @@ export class XBookmarksView extends ItemView {
           function __xbsCaptureTemplate(url, headers) {
             try {
               if (window.__xbsReqTemplate) return;
-              if (typeof url !== 'string' || url.indexOf('/api/graphql/') === -1) return;
-              if (!/\\/Bookmarks\\?/.test(url)) return;
+              // Matches both generations: x.com/i/api/graphql/<id>/Bookmarks and
+              // api.x.com/graphql/<id>/bookmarksQuery (X's Relay client, seen Nov 2026).
+              if (typeof url !== 'string' || url.indexOf('/graphql/') === -1) return;
+              if (!/\\/[Bb]ookmarks(?:Query)?\\?/.test(url)) return;
               var h = {};
               if (headers) {
                 if (typeof headers.forEach === 'function') {
@@ -373,12 +381,12 @@ export class XBookmarksView extends ItemView {
               var itemCount = 0;
               for (var i = 0; i < ins.length; i++) {
                 var it = ins[i] || {};
-                if (it.type !== 'TimelineAddEntries') continue;
+                if ((it.type || it.__typename) !== 'TimelineAddEntries') continue;
                 sawAddEntries = true;
                 var ents = it.entries || [];
                 for (var j = 0; j < ents.length; j++) {
                   var c = (ents[j] || {}).content || {};
-                  if ((c.entryType || c.itemType) === 'TimelineTimelineItem') itemCount++;
+                  if ((c.entryType || c.itemType || c.__typename) === 'TimelineTimelineItem') itemCount++;
                 }
               }
               // A page with items proves the walk is actually reading the list. Without that,
@@ -410,7 +418,7 @@ export class XBookmarksView extends ItemView {
             }
             for (var k in obj) {
               if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
-              if (k === 'quoted_status_result') continue;
+              if (k === 'quoted_tweet_results' || k === 'quoted_status_result') continue;
               if (obj[k] && typeof obj[k] === 'object') {
                 var r = __xbsFirstTweetId(obj[k], depth + 1);
                 if (r) return r;
@@ -439,15 +447,16 @@ export class XBookmarksView extends ItemView {
                 var ents = (ins[i] && ins[i].entries) || [];
                 for (var j = 0; j < ents.length; j++) {
                   var e = ents[j] || {};
-                  if (e.sortIndex === undefined || e.sortIndex === null) continue;
+                  var sortIndex = e.sortIndex !== undefined ? e.sortIndex : e.sort_index;
+                  if (sortIndex === undefined || sortIndex === null) continue;
                   var c = e.content || {};
-                  if (c.cursorType) continue; // cursor entries hold no bookmark
+                  if (c.cursorType || c.cursor_type) continue; // cursor entries hold no bookmark
                   // X names timeline entries "tweet-<id>"; fall back to walking the entry if that
                   // convention ever changes.
-                  var m = /(\\d{10,})/.exec(String(e.entryId || ''));
+                  var m = /(\\d{10,})/.exec(String(e.entryId || e.entry_id || ''));
                   var id = m ? m[1] : __xbsFirstTweetId(c, 0);
                   if (id) {
-                    window.__xbsOrder[id] = String(e.sortIndex);
+                    window.__xbsOrder[id] = String(sortIndex);
                     pageIds.push(id);
                   }
                 }
@@ -475,7 +484,7 @@ export class XBookmarksView extends ItemView {
 
           var __xbsOrigSend = XMLHttpRequest.prototype.send;
           XMLHttpRequest.prototype.send = function() {
-            if (this.__xbsUrl && this.__xbsUrl.indexOf('/api/graphql/') !== -1) {
+            if (this.__xbsUrl && this.__xbsUrl.indexOf('/graphql/') !== -1) {
               __xbsCaptureTemplate(this.__xbsUrl, this.__xbsHeaders);
               var xhrSelf = this;
               xhrSelf.addEventListener('load', function() {
@@ -510,7 +519,7 @@ export class XBookmarksView extends ItemView {
               __xbsCaptureTemplate(url, fh);
             } catch (e) {}
             var p = __xbsOrigFetch.apply(this, arguments);
-            if (url.indexOf('/api/graphql/') !== -1) {
+            if (url.indexOf('/graphql/') !== -1) {
               p = p.then(function(resp) {
                 var clone = resp.clone();
                 clone.text().then(function(text) {
@@ -540,7 +549,7 @@ export class XBookmarksView extends ItemView {
       if (!window.__xbsFetchBookmarkPage) {
         function __xbsFindBottomCursor(obj, depth) {
           if (!obj || typeof obj !== 'object' || depth > 25) return null;
-          if (obj.cursorType === 'Bottom' && typeof obj.value === 'string') return obj.value;
+          if ((obj.cursorType === 'Bottom' || obj.cursor_type === 'Bottom') && typeof obj.value === 'string') return obj.value;
           if (Array.isArray(obj)) {
             for (var i = 0; i < obj.length; i++) {
               var r = __xbsFindBottomCursor(obj[i], depth + 1);
@@ -566,7 +575,8 @@ export class XBookmarksView extends ItemView {
             var variables = {};
             try { variables = JSON.parse(u.searchParams.get('variables') || '{}'); } catch (e) {}
             variables.count = 100;
-            variables.includePromotedContent = false;
+            // Only when the captured request has it: the Relay query no longer declares this variable.
+            if ('includePromotedContent' in variables) variables.includePromotedContent = false;
             if (cursor) variables.cursor = cursor; else delete variables.cursor;
             u.searchParams.set('variables', JSON.stringify(variables));
 
@@ -799,12 +809,14 @@ export class XBookmarksView extends ItemView {
     if (phase === 'cancelled') return 'cancelled';
     if (phase === 'timeout') {
       console.warn('[x-bookmarks] no Bookmarks request template captured — using scroll capture.');
+      this.captureSummary = 'scroll (no request template)';
       return 'fallback';
     }
 
     const result = await this.paginateViaApi(incremental);
     if (!result) return 'fallback';
     if (result.stoppedReason === 'cancelled') return 'cancelled';
+    this.captureSummary = `api:${result.stoppedReason} after ${result.pages} pages, ${result.tweets.length} tweets`;
 
     // Only trust a clean end-of-list (or the incremental waterline / page-cap guardrail). An
     // error/429 stop means X tightened enforcement or drifted — discard the partial result and
@@ -812,6 +824,15 @@ export class XBookmarksView extends ItemView {
     const CLEAN_STOPS = new Set(['end-of-list', 'no-cursor', 'no-new', 'cursor-repeat', 'incremental-waterline', 'page-cap']);
     if (!CLEAN_STOPS.has(result.stoppedReason)) {
       console.warn(`[x-bookmarks] API capture incomplete (${result.stoppedReason}) — falling back to scroll.`);
+      this.captureSummary = `scroll (api: ${result.stoppedReason})`;
+      return 'fallback';
+    }
+
+    // A "clean" stop that produced no tweets means X replied in a shape we could not read — not that
+    // the capture succeeded. Give the scroll path a chance rather than reporting an empty list.
+    if (result.tweets.length === 0) {
+      console.warn(`[x-bookmarks] API capture read 0 tweets over ${result.pages} pages (${result.stoppedReason}) — falling back to scroll.`);
+      this.captureSummary = `scroll (api: 0 tweets, ${result.stoppedReason})`;
       return 'fallback';
     }
 
@@ -1433,6 +1454,7 @@ export class XBookmarksView extends ItemView {
       this.cancelRequested = false;
       this.collectedBookmarks = new Map();
       this.stoppedAtWaterline = false;
+      this.captureSummary = 'scroll';
       this.showFullScanLabel = false;
       let noNewCount = 0;
       let iterationCount = 0;
@@ -1887,7 +1909,7 @@ export class XBookmarksView extends ItemView {
     // stuck doing a full scan every sync, and would otherwise be indistinguishable from a slow
     // account. A proven run needs no narration.
     if (!this.plugin.settings.coverageProven) {
-      console.warn(`[x-bookmarks] end of bookmark list not confirmed (sawTimelineData=${sawTimelineData}, reachedEnd=${reachedEnd}, stoppedAtWaterline=${this.stoppedAtWaterline}) — the next sync will run a full scan.`);
+      console.warn(`[x-bookmarks] end of bookmark list not confirmed (sawTimelineData=${sawTimelineData}, reachedEnd=${reachedEnd}, stoppedAtWaterline=${this.stoppedAtWaterline}, capture=${this.captureSummary}) — the next sync will run a full scan.`);
     }
 
     // Consume the one-shot full-scan flag now that capture reached the end.
@@ -1903,13 +1925,18 @@ export class XBookmarksView extends ItemView {
     // already-imported posts get scraped from the rendered page, and every downstream message
     // reports success.
     const coverageUnconfirmed = !this.plugin.settings.coverageProven;
-    if (coverageUnconfirmed) {
-      new Notice('Could not confirm your whole bookmark list was read — some may be missing. The next sync will run a full scan.', 8000);
+
+    // No timeline data and no tweets is a failed read, not an empty list. Saying "no bookmarks found"
+    // is what made X's page rewrite look like the user's list had vanished.
+    if (this.collectedBookmarks.size === 0) {
+      new Notice(sawTimelineData
+        ? 'No bookmarks found.'
+        : 'Could not read any bookmarks from X. If your list isn\'t empty, X may have changed its page — see the developer console for details.', 8000);
+      return;
     }
 
-    if (this.collectedBookmarks.size === 0) {
-      new Notice('No bookmarks found.');
-      return;
+    if (coverageUnconfirmed) {
+      new Notice('Could not confirm your whole bookmark list was read — some may be missing. The next sync will run a full scan.', 8000);
     }
 
     // Only the bookmarks that can actually be imported reach the modal. Already-imported ones were
