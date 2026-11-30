@@ -326,13 +326,23 @@ export class XBookmarksView extends ItemView {
           // the current queryId + features, the headers carry the bearer + csrf. Nothing is
           // hardcoded — the cursor-pagination path replays this exact shape. auth_token is
           // never read or stored; the browser attaches it on same-origin fetch.
-          function __xbsCaptureTemplate(url, headers) {
+          //
+          // Decided by the response, not the operation name: X renamed the operation twice in a month
+          // (Bookmarks → bookmarksQuery → BookmarkTimeline, Nov 2026), and each rename silently dropped
+          // every sync to scroll capture. The response key has stayed bookmark_timeline_v2 throughout.
+          // ^bookmark_timeline also keeps a bookmark *folder* timeline (bookmark_collection_timeline)
+          // from becoming the template, which would make the walk cover one folder only.
+          function __xbsCaptureTemplate(url, headers, data) {
             try {
               if (window.__xbsReqTemplate) return;
-              // Matches both generations: x.com/i/api/graphql/<id>/Bookmarks and
-              // api.x.com/graphql/<id>/bookmarksQuery (X's Relay client, seen Nov 2026).
               if (typeof url !== 'string' || url.indexOf('/graphql/') === -1) return;
-              if (!/\\/[Bb]ookmarks(?:Query)?\\?/.test(url)) return;
+              var root = data && data.data;
+              if (!root || typeof root !== 'object') return;
+              var isTimeline = false;
+              for (var rk in root) {
+                if (Object.prototype.hasOwnProperty.call(root, rk) && /^bookmark_timeline/.test(rk)) { isTimeline = true; break; }
+              }
+              if (!isTimeline) return;
               var h = {};
               if (headers) {
                 if (typeof headers.forEach === 'function') {
@@ -485,7 +495,6 @@ export class XBookmarksView extends ItemView {
           var __xbsOrigSend = XMLHttpRequest.prototype.send;
           XMLHttpRequest.prototype.send = function() {
             if (this.__xbsUrl && this.__xbsUrl.indexOf('/graphql/') !== -1) {
-              __xbsCaptureTemplate(this.__xbsUrl, this.__xbsHeaders);
               var xhrSelf = this;
               xhrSelf.addEventListener('load', function() {
                 try {
@@ -498,6 +507,7 @@ export class XBookmarksView extends ItemView {
                     data = JSON.parse(xhrSelf.responseText);
                   }
                   if (data) {
+                    __xbsCaptureTemplate(xhrSelf.__xbsUrl, xhrSelf.__xbsHeaders, data);
                     var before = Object.keys(window.__xbsApiCollected).length;
                     __xbsDetectEndOfList(data);
                     __xbsRecordOrder(data);
@@ -514,9 +524,9 @@ export class XBookmarksView extends ItemView {
           var __xbsOrigFetch = window.fetch;
           window.fetch = function(input, init) {
             var url = typeof input === 'string' ? input : (input && input.url) ? input.url : String(input);
+            var fh = null;
             try {
-              var fh = (init && init.headers) || (input && typeof input === 'object' && input.headers) || null;
-              __xbsCaptureTemplate(url, fh);
+              fh = (init && init.headers) || (input && typeof input === 'object' && input.headers) || null;
             } catch (e) {}
             var p = __xbsOrigFetch.apply(this, arguments);
             if (url.indexOf('/graphql/') !== -1) {
@@ -525,6 +535,7 @@ export class XBookmarksView extends ItemView {
                 clone.text().then(function(text) {
                   try {
                     var data = JSON.parse(text);
+                    __xbsCaptureTemplate(url, fh, data);
                     __xbsDetectEndOfList(data);
                     __xbsRecordOrder(data);
                     __xbsFindTweets(data, 0);

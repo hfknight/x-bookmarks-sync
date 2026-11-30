@@ -159,6 +159,25 @@ const walk = async (win: Page, cursor: string | null) =>
     });
   }
 
+  console.log('Template is chosen by response, not operation name');
+  {
+    const renamed = 'https://api.x.com/graphql/def/BookmarkTimeline?variables=' + encodeURIComponent(JSON.stringify({ count: 20 }));
+    const folder = 'https://api.x.com/graphql/ghi/BookmarkFolderTimeline?variables=' + encodeURIComponent(JSON.stringify({ count: 20, bookmark_collection_id: '1' }));
+    const folderPage = { data: { bookmark_collection_timeline: { timeline: relayPage2.data.bookmark_timeline_v2.timeline } } };
+    const other = 'https://api.x.com/graphql/jkl/fetchNotificationBadgeCountsQuery?variables=%7B%7D';
+    const { win } = makePage([{ data: { viewer: {} } }, folderPage, relayPage2]);
+    const settle = () => new Promise(resolve => setImmediate(resolve)).then(() => new Promise(resolve => setImmediate(resolve)));
+    await win.fetch(other, { headers: HEADERS });
+    await settle();
+    check('an unrelated GraphQL response is not the template', () => assert.equal(win.__xbsReqTemplate, undefined));
+    await win.fetch(folder, { headers: HEADERS });
+    await settle();
+    check('a bookmark folder timeline is not the template', () => assert.equal(win.__xbsReqTemplate, undefined));
+    await win.fetch(renamed, { headers: HEADERS });
+    await settle();
+    check('a renamed operation (BookmarkTimeline) is still captured', () => assert.equal(win.__xbsReqTemplate.url, renamed));
+  }
+
   console.log('Empty first page');
   {
     const { win } = makePage([relayEmpty]);
