@@ -89,6 +89,9 @@ function tweetDateString(id: string): string {
 
 export default class XBookmarksSync extends Plugin {
   importedIds: Set<string> = new Set();
+  // True while saveBookmarksToVault is writing notes. The import modal closes before the write
+  // starts, so without this a second Extract could run mid-import and save a half-built importedIds.
+  importing = false;
   settings: XBookmarksSyncData = {
     importedIds: [],
     defaultFolder: 'x-bookmarks',
@@ -552,30 +555,51 @@ export default class XBookmarksSync extends Plugin {
     }
 
     let count = 0;
-    for (const tweet of bookmarks) {
-      // Skip already-imported tweets by ID (not by filename): with configurable, non-unique formats a
-      // filename match can be a *different* tweet, so deciding on the name would silently drop notes.
-      if (this.isTweetImported(tweet)) {
+    let failed = 0;
+    this.importing = true;
+    try {
+      for (const tweet of bookmarks) {
+        // Skip already-imported tweets by ID (not by filename): with configurable, non-unique formats a
+        // filename match can be a *different* tweet, so deciding on the name would silently drop notes.
+        if (this.isTweetImported(tweet)) {
+          this.importedIds.add(tweet.id);
+          continue;
+        }
+        // A filename clash here is a *different* note — disambiguate with -N (same as the article-rename
+        // path) rather than skipping. Only mark imported once the note is actually written. The adapter
+        // check catches names that differ only in case, which a case-insensitive disk (macOS, Windows)
+        // treats as the same file even though the vault's own index doesn't.
+        const desired = this.getFileName(tweet);
+        let fileName = desired;
+        let n = 1;
+        while (this.app.vault.getAbstractFileByPath(fileName) || await this.app.vault.adapter.exists(fileName)) {
+          fileName = desired.replace(/\.md$/, `-${n}.md`);
+          n++;
+        }
+        // One bad note must not abort the batch: the notes before it are already on disk, and an
+        // exception here used to skip the save below, leaving them on disk but missing from importedIds
+        // — so the next sync offered them again and importing them made duplicates.
+        try {
+          await this.app.vault.create(fileName, this.formatTweet(tweet));
+        } catch (e) {
+          failed++;
+          console.warn(`[x-bookmarks] could not create ${fileName}:`, e);
+          continue;
+        }
+        count++;
         this.importedIds.add(tweet.id);
-        continue;
+        // Persist progress periodically so a quit or crash mid-import loses at most a few ids.
+        if (count % 100 === 0) await this.saveSettings();
       }
-      // A filename clash here is a *different* note — disambiguate with -N (same as the article-rename
-      // path) rather than skipping. Only mark imported once the note is actually written.
-      const desired = this.getFileName(tweet);
-      let fileName = desired;
-      let n = 1;
-      while (this.app.vault.getAbstractFileByPath(fileName)) {
-        fileName = desired.replace(/\.md$/, `-${n}.md`);
-        n++;
-      }
-      await this.app.vault.create(fileName, this.formatTweet(tweet));
-      count++;
-      this.importedIds.add(tweet.id);
+    } finally {
+      this.importing = false;
+      this.settings.lastSyncAt = new Date().toISOString();
+      await this.saveSettings();
+      this.refreshSettingsTab();
     }
-    this.settings.lastSyncAt = new Date().toISOString();
-    await this.saveSettings();
-    this.refreshSettingsTab();
-    new Notice(`Successfully saved ${count} new bookmarks!`);
+    new Notice(failed > 0
+      ? `Saved ${count} new bookmarks; ${failed} could not be saved (see the developer console).`
+      : `Successfully saved ${count} new bookmarks!`);
   }
 
   formatTweet(tweet: Tweet) {

@@ -1445,6 +1445,10 @@ export class XBookmarksView extends ItemView {
   }
 
   private async autoScrollAndExtract() {
+    if (this.plugin.importing) {
+      new Notice('Still saving the previous import — try again when it finishes.');
+      return;
+    }
     if (!this.webview) return;
     if (this.isScrolling) return;
 
