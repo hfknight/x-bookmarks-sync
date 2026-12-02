@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.3
+
+- **Sync works again on X's new bookmarks page** ([#11](https://github.com/hfknight/x-bookmarks-sync/issues/11)) — X is gradually moving accounts to a new version of its web app. On those accounts every sync ended with "No bookmarks found." even though your bookmarks showed normally in the X view. The plugin now reads bookmarks from both the old and the new version. Thanks to [@hendrysuwanda](https://github.com/hendrysuwanda) for the fix.
+- **No more duplicate notes after an interrupted import** — quitting or reloading Obsidian partway through a large import used to lose track of the notes already written, so the next sync offered them again and importing them created `-1` copies. Progress is now saved as the import goes. A note that can't be created is skipped (and counted in the final notice) instead of stopping the whole import.
+- **A failed read no longer says "No bookmarks found."** — if the plugin couldn't read anything from X, it now says so, instead of reporting an empty bookmark list.
+
 ## 1.4.2
 
 - **Note filenames no longer contain `#`, `^`, `[` or `]`** ([#10](https://github.com/hfknight/x-bookmarks-sync/issues/10)) — a bookmark starting with a hashtag such as `#CancelStudentDebt` produced a filename containing `#`, which breaks `[[links]]` to the note and makes some sync tools (e.g. Self-hosted LiveSync) silently skip the file. These characters are now left out of new notes' filenames. Existing notes keep their names; renaming one won't cause it to be imported again.
