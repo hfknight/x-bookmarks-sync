@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.4
+
+- **Only your bookmarks are imported on X's new version** — on accounts X has moved to its new web app, a sync could also pick up posts from elsewhere on X's page (posts that aren't in your bookmarks) and offer them as bookmarks. The plugin now only imports posts that come from your bookmark list.
+
 ## 1.4.3
 
 - **Sync works again on X's new bookmarks page** ([#11](https://github.com/hfknight/x-bookmarks-sync/issues/11)) — X is gradually moving accounts to a new version of its web app. On those accounts every sync ended with "No bookmarks found." even though your bookmarks showed normally in the X view. The plugin now reads bookmarks from both the old and the new version. Thanks to [@hendrysuwanda](https://github.com/hendrysuwanda) for the fix.
