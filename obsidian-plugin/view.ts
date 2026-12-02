@@ -453,19 +453,21 @@ export class XBookmarksView extends ItemView {
               var tl = (root[tlKey] && root[tlKey].timeline) || root[tlKey];
               var ins = (tl && tl.instructions) || [];
               window.__xbsOrder = window.__xbsOrder || {};
+              window.__xbsBookmarkIds = window.__xbsBookmarkIds || {};
               for (var i = 0; i < ins.length; i++) {
                 var ents = (ins[i] && ins[i].entries) || [];
                 for (var j = 0; j < ents.length; j++) {
                   var e = ents[j] || {};
-                  var sortIndex = e.sortIndex !== undefined ? e.sortIndex : e.sort_index;
-                  if (sortIndex === undefined || sortIndex === null) continue;
                   var c = e.content || {};
                   if (c.cursorType || c.cursor_type) continue; // cursor entries hold no bookmark
                   // X names timeline entries "tweet-<id>"; fall back to walking the entry if that
                   // convention ever changes.
                   var m = /(\\d{10,})/.exec(String(e.entryId || e.entry_id || ''));
                   var id = m ? m[1] : __xbsFirstTweetId(c, 0);
-                  if (id) {
+                  if (!id) continue;
+                  window.__xbsBookmarkIds[id] = 1;
+                  var sortIndex = e.sortIndex !== undefined ? e.sortIndex : e.sort_index;
+                  if (sortIndex !== undefined && sortIndex !== null) {
                     window.__xbsOrder[id] = String(sortIndex);
                     pageIds.push(id);
                   }
@@ -475,6 +477,20 @@ export class XBookmarksView extends ItemView {
             return pageIds;
           }
           window.__xbsRecordOrder = __xbsRecordOrder;
+
+          // The hooks parse every GraphQL response on the page, so __xbsApiCollected also holds
+          // tweets from other timelines X loads alongside the list. Capture reads through this, which
+          // keeps only ids a bookmarks response listed. __xbsBookmarkIds lives for the page (unlike
+          // the per-run __xbsOrder), so bookmarks the page fetched before a sync started still count.
+          window.__xbsBookmarkTweets = function() {
+            var ids = window.__xbsBookmarkIds || {};
+            var all = window.__xbsApiCollected || {};
+            var out = [];
+            for (var tid in all) {
+              if (Object.prototype.hasOwnProperty.call(all, tid) && ids[tid]) out.push(all[tid]);
+            }
+            return out;
+          };
 
           // XHR interceptor
           var __xbsOrigOpen = XMLHttpRequest.prototype.open;
@@ -766,7 +782,7 @@ export class XBookmarksView extends ItemView {
     if (pages >= MAX_PAGES) stoppedReason = 'page-cap';
 
     const apiJson = await this.webview.executeJavaScript(
-      '(function(){ try { return JSON.stringify(Object.values(window.__xbsApiCollected || {})); } catch(e){ return "[]"; } })()'
+      '(function(){ try { return JSON.stringify(window.__xbsBookmarkTweets ? window.__xbsBookmarkTweets() : []); } catch(e){ return "[]"; } })()'
     ) as string;
     const tweets = (apiJson ? JSON.parse(apiJson) : []) as Tweet[];
 
@@ -1810,7 +1826,7 @@ export class XBookmarksView extends ItemView {
         // These arrive before DOM rendering and are immune to virtual-list truncation.
         // JSON.stringify in the webview avoids Electron structured-clone failures.
         const apiJson = await this.webview.executeJavaScript(
-          '(function(){ try { return JSON.stringify(Object.values(window.__xbsApiCollected || {})); } catch(e) { return "[]"; } })()'
+          '(function(){ try { return JSON.stringify(window.__xbsBookmarkTweets ? window.__xbsBookmarkTweets() : []); } catch(e) { return "[]"; } })()'
         ) as string;
         const apiResult = (apiJson ? JSON.parse(apiJson) : []) as Tweet[];
         for (const tweet of apiResult) {
@@ -1876,7 +1892,7 @@ export class XBookmarksView extends ItemView {
           try {
             return JSON.stringify({
               observer: Object.values(window.__xbsCollected || {}),
-              api: Object.values(window.__xbsApiCollected || {})
+              api: window.__xbsBookmarkTweets ? window.__xbsBookmarkTweets() : []
             });
           } catch(e) { return '{"observer":[],"api":[]}'; }
         })()`) as string;

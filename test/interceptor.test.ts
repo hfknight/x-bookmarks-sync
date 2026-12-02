@@ -178,6 +178,27 @@ const walk = async (win: Page, cursor: string | null) =>
     check('a renamed operation (BookmarkTimeline) is still captured', () => assert.equal(win.__xbsReqTemplate.url, renamed));
   }
 
+  console.log('Only tweets from a bookmarks response are handed to capture');
+  {
+    const homeUrl = 'https://api.x.com/graphql/mno/HomeTimeline?variables=%7B%7D';
+    const homePage = { data: { home: { home_timeline_urt: { instructions: [{ __typename: 'TimelineAddEntries', entries: [
+      relayEntry('3000000000000000001', {}),
+    ] }] } } } };
+    const { win } = makePage([relayPage2, homePage]);
+    const settle = () => new Promise(resolve => setImmediate(resolve)).then(() => new Promise(resolve => setImmediate(resolve)));
+    await win.fetch(RELAY_URL, { headers: HEADERS }); // X's own bookmarks load
+    await settle();
+    // A sync resets the per-run order map after the page has loaded; bookmarks the page already
+    // fetched must still count.
+    win.__xbsOrder = {};
+    await win.fetch(homeUrl, { headers: HEADERS }); // any other GraphQL traffic on the page
+    await settle();
+    check('the hook parses both responses', () =>
+      assert.deepEqual(Object.keys(win.__xbsApiCollected).sort(), ['2000000000000000001', '3000000000000000001']));
+    check('only the bookmark is returned for capture', () =>
+      assert.deepEqual((win.__xbsBookmarkTweets() as { id: string }[]).map(t => t.id), ['2000000000000000001']));
+  }
+
   console.log('Empty first page');
   {
     const { win } = makePage([relayEmpty]);
