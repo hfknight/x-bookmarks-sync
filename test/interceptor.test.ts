@@ -9,7 +9,7 @@ import vm from 'node:vm';
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, '..', 'obsidian-plugin', 'view.ts'), 'utf8');
 const scriptOf = (method: string): string => {
-  const m = new RegExp(`private ${method}\\(\\): string \\{\\s*return \`([\\s\\S]*?)\`;\\n\\s*\\}`).exec(source);
+  const m = new RegExp(`private ${method}\\(\\): string \\{\\s*return \`([\\s\\S]*?)\`;\\r?\\n\\s*\\}`).exec(source);
   assert.ok(m, `could not find ${method}`);
   return (0, eval)('`' + m![1] + '`') as string;
 };

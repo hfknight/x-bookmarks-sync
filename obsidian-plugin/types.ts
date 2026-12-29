@@ -92,4 +92,7 @@ export interface XBookmarksSyncData {
   // Screen name of the signed-in X account, cached from the most recent sync. Deliberately stale
   // (never probed live) — shown in the settings tab's signed-in indicator, and cleared on sign out.
   signedInHandle: string | null;
+  // Optional periodic extraction. Zero disables it; scheduled runs only use a proven incremental
+  // waterline and still open the ordinary selection modal rather than writing notes automatically.
+  autoSyncIntervalMinutes: number;
 }

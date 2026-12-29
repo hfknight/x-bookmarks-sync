@@ -42,6 +42,12 @@ Check **Sync from last** in the toolbar before clicking **Extract bookmarks**. T
 
 > **Automatic full scans:** The shortcut is only safe if an earlier scan actually reached the end of your bookmark list — otherwise it would stop at a gap and hide everything below it. So the checkbox also clears itself, and the next scan is a full one, whenever that can't be confirmed: after a scan that ended without reaching the end of the list, or after you import only part of what was offered. Re-check it any time to go back to fast top-ups.
 
+### Scheduled bookmark scans
+
+The **Scheduled bookmark scan** setting is off by default. Choose an interval to have the plugin run the existing incremental extraction while the X Bookmarks view is the active Obsidian pane and the Obsidian window is focused. A scan still opens the regular selection dialog; it never writes bookmark notes automatically.
+
+Scheduled scans only run after a previous scan proved full-list coverage, with **Sync from last** enabled and no forced full scan pending. The first full scan and recovery scans remain manual. If the X Bookmarks view is not active when a scan is due, the missed interval is coalesced and the scan can start the next time the view is active; it does not open the X view or begin a scan in the background. Losing window focus, switching panes, or navigating away from the bookmarks page during a scheduled scan cancels it. Keep Obsidian in front for reliable capture.
+
 ### Importing a large backlog in batches
 
 If a first sync turns up more bookmarks than you want to file at once, use **First N** in the selection modal — set the number, import that batch, then click **Extract bookmarks** again for the next one. The plugin keeps "Sync from last" unchecked while bookmarks remain unimported, so each round picks up where the last left off. Once you import everything offered, it re-checks itself and normal fast syncing resumes.
@@ -94,6 +100,7 @@ Open **Settings → X Bookmarks Sync** to configure:
 | **Default folder** | Vault folder where bookmark notes are saved | `x-bookmarks` |
 | **Default tags** | Tags applied to every imported note (chip UI — press Enter to add) | `twitter`, `bookmark` |
 | **Note name format** | How note filenames are built — Date – author – title, Author – title, Date – title, or Title – author | Date – author – title |
+| **Scheduled bookmark scan** | Periodically extract new bookmarks while the X Bookmarks view is active; the normal selection dialog still requires confirmation | Off |
 | **Last sync** | Timestamp of the most recent successful import (read-only) | — |
 | **Clear import history** | Removes all tracked import IDs, allowing previously imported bookmarks to be re-imported | — |
 

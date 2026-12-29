@@ -6,6 +6,7 @@ import { renderQuotedSection } from './quoted';
 import { XBookmarksView, isBookmarksUrl } from './view';
 import { XBookmarksSyncSettingTab } from './settings-tab';
 import { WhatsNewModal, parseChangelog, notesSince } from './whats-new-modal';
+import { normalizeAutoSyncInterval } from './scheduled-sync';
 
 interface ElectronWebview extends HTMLElement {
   executeJavaScript(code: string): Promise<unknown>;
@@ -104,9 +105,14 @@ export default class XBookmarksSync extends Plugin {
     selectBatchSize: 100,
     syncFromLast: false,
     signedInHandle: null,
+    autoSyncIntervalMinutes: 0,
   };
   pendingOpenUrl: string | null = null;
   settingTab: XBookmarksSyncSettingTab | null = null;
+  private nextScheduledSyncAt: number | null = null;
+  private scheduledSyncInFlight = false;
+  private scheduledSyncView: XBookmarksView | null = null;
+  private unloading = false;
 
   // Re-store the declarative setting definitions so dynamic descs (last sync, import count,
   // signed-in handle) aren't served from the snapshot taken at addSettingTab() time. The 1.13+
@@ -134,9 +140,15 @@ export default class XBookmarksSync extends Plugin {
       // so upgrading doesn't silently switch anyone to full scans.
       syncFromLast: data?.syncFromLast ?? ((data?.importedIds?.length ?? 0) > 0),
       signedInHandle: data?.signedInHandle ?? null,
+      autoSyncIntervalMinutes: normalizeAutoSyncInterval(data?.autoSyncIntervalMinutes),
     };
     this.importedIds = new Set(this.settings.importedIds);
+    this.resetScheduledSync();
     await this.maybeShowWhatsNew();
+
+    // Obsidian owns the timer and clears it when the plugin unloads. A lightweight tick coalesces
+    // missed intervals; it never opens the X view or starts a scan while the app is in background.
+    this.registerInterval(window.setInterval(() => { void this.tickScheduledSync(); }, 60_000));
 
     addIcon('x-bookmarks-sync', `<path d="M 50 16.67 A 33.33 33.33 0 0 1 73.75 73.75 M 73.75 52.92 V 73.75 H 94.58" stroke="currentColor" stroke-width="8.33" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M 50 83.33 A 33.33 33.33 0 0 1 26.25 26.25 M 26.25 47.08 V 26.25 H 5.42" stroke="currentColor" stroke-width="8.33" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M 60.42 33.75 H 65.83 L 53.75 47.5 L 67.92 66.25 H 57.08 L 48.75 55 L 38.33 66.25 H 32.92 L 45.42 51.67 L 32.08 33.75 H 42.92 L 50.42 44.17 Z" fill="currentColor" stroke="none"/>`);
 
@@ -204,6 +216,40 @@ export default class XBookmarksSync extends Plugin {
   }
 
   onunload() {
+    this.unloading = true;
+    this.nextScheduledSyncAt = null;
+    if (this.scheduledSyncView) this.scheduledSyncView.cancelRequested = true;
+  }
+
+  resetScheduledSync(): void {
+    const interval = this.settings.autoSyncIntervalMinutes;
+    this.nextScheduledSyncAt = interval > 0 ? Date.now() + interval * 60_000 : null;
+  }
+
+  private async tickScheduledSync(): Promise<void> {
+    if (this.unloading) return;
+    const interval = this.settings.autoSyncIntervalMinutes;
+    const dueAt = this.nextScheduledSyncAt;
+    if (interval <= 0 || dueAt === null || Date.now() < dueAt || this.scheduledSyncInFlight) return;
+
+    const view = this.app.workspace.activeLeaf?.view;
+    if (!(view instanceof XBookmarksView) || !view.canStartScheduledSync()) return;
+
+    this.scheduledSyncInFlight = true;
+    this.scheduledSyncView = view;
+    try {
+      await view.runScheduledSync();
+    } catch (error) {
+      console.error('[x-bookmarks] scheduled scan failed:', error);
+      new Notice('Scheduled bookmark scan failed. The next attempt will run at the next interval.');
+    } finally {
+      this.scheduledSyncInFlight = false;
+      this.scheduledSyncView = null;
+      if (!this.unloading) {
+        const latestInterval = this.settings.autoSyncIntervalMinutes;
+        this.nextScheduledSyncAt = latestInterval > 0 ? Date.now() + latestInterval * 60_000 : null;
+      }
+    }
   }
 
   async saveSettings() {
