@@ -2,6 +2,7 @@ import { App, PluginSettingTab, Setting, requireApiVersion } from 'obsidian';
 import type { SettingControl, SettingDefinition } from 'obsidian';
 import type XBookmarksSync from './main';
 import { SignOutConfirmModal } from './modal';
+import { normalizeAutoSyncInterval } from './scheduled-sync';
 
 export class XBookmarksSyncSettingTab extends PluginSettingTab {
   plugin: XBookmarksSync;
@@ -46,6 +47,22 @@ export class XBookmarksSyncSettingTab extends PluginSettingTab {
         render: (setting) => this.renderTagChips(setting),
       },
       {
+        name: 'Scheduled bookmark scan',
+        desc: 'Off by default. While X Bookmarks is the active pane and Obsidian is focused, periodically run the existing incremental extraction and open its review dialog. It never imports notes automatically. Requires one completed full scan with proven coverage and Sync from last enabled.',
+        control: {
+          type: 'dropdown',
+          key: 'autoSyncIntervalMinutes',
+          options: {
+            '0': 'Off',
+            '30': 'Every 30 minutes',
+            '60': 'Every hour',
+            '360': 'Every 6 hours',
+            '720': 'Every 12 hours',
+            '1440': 'Every day',
+          },
+        },
+      },
+      {
         name: 'Account',
         desc: this.plugin.settings.signedInHandle
           ? (this.plugin.settings.lastSyncAt
@@ -75,8 +92,12 @@ export class XBookmarksSyncSettingTab extends PluginSettingTab {
       const trimmed = value.trim().replace(/^\/+|\/+$/g, '');
       value = trimmed || 'x-bookmarks';
     }
+    if (key === 'autoSyncIntervalMinutes') {
+      value = normalizeAutoSyncInterval(value);
+    }
     (this.plugin.settings as unknown as Record<string, unknown>)[key] = value;
     await this.plugin.saveSettings();
+    if (key === 'autoSyncIntervalMinutes') this.plugin.resetScheduledSync();
   }
 
   // Legacy fallback for Obsidian < 1.13 (minAppVersion 1.7.2). Newer hosts

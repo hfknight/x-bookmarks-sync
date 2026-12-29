@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Optional scheduled bookmark scans** — run the existing incremental extraction at a chosen interval while the X Bookmarks view is active and Obsidian is focused. The normal selection dialog remains in control of imports; full scans and background runs are not automated.
+
 ## 1.4.4
 
 - **Only your bookmarks are imported on X's new version** — on accounts X has moved to its new web app, a sync could also pick up posts from elsewhere on X's page (posts that aren't in your bookmarks) and offer them as bookmarks. The plugin now only imports posts that come from your bookmark list.

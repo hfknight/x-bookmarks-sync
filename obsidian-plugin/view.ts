@@ -4,6 +4,7 @@ import type XBookmarksSync from './main';
 import { BookmarkSelectionModal } from './modal';
 import { VIEW_TYPE, X_SESSION_PARTITION, X_WEBVIEW_UA, Tweet, QuotedTweet } from './types';
 import { SyndicationTweet, SyndicationMedia, parseQuotedTweet } from './quoted';
+import { canStartScheduledSync as isScheduledSyncReady } from './scheduled-sync';
 
 const TWEET_OR_ARTICLE_URL = /\/(?:status|article)\/\d+/;
 
@@ -67,6 +68,8 @@ export class XBookmarksView extends ItemView {
   showFullScanLabel: boolean = false;
   syncFromLastLabel: HTMLElement | null = null;
   syncFromLastCheckbox: HTMLInputElement | null = null;
+  private selectionModalOpen = false;
+  private scheduledScanActive = false;
 
   constructor(leaf: WorkspaceLeaf, plugin: XBookmarksSync) {
     super(leaf);
@@ -174,10 +177,12 @@ export class XBookmarksView extends ItemView {
 
     this.webview.addEventListener('did-navigate', (e: Event & { url: string }) => {
       this.currentUrl = e.url;
+      if (this.scheduledScanActive && !isBookmarksUrl(e.url)) this.cancelRequested = true;
       this.updateToolbar();
     });
     this.webview.addEventListener('did-navigate-in-page', (e: Event & { url: string }) => {
       this.currentUrl = e.url;
+      if (this.scheduledScanActive && !isBookmarksUrl(e.url)) this.cancelRequested = true;
       this.updateToolbar();
     });
 
@@ -986,6 +991,50 @@ export class XBookmarksView extends ItemView {
     }
   }
 
+  canStartScheduledSync(): boolean {
+    const ownerDocument = this.containerEl.ownerDocument;
+    return isScheduledSyncReady({
+      enabled: this.plugin.settings.autoSyncIntervalMinutes > 0,
+      coverageProven: this.plugin.settings.coverageProven,
+      syncFromLast: this.plugin.settings.syncFromLast && this.incrementalMode,
+      forceFullScanOnNextSync: this.plugin.settings.forceFullScanOnNextSync,
+      hasImportedBookmarks: this.plugin.importedIds.size > 0,
+      activeView: this.app.workspace.activeLeaf?.view === this,
+      windowFocused: ownerDocument.hasFocus(),
+      documentVisible: ownerDocument.visibilityState === 'visible',
+      bookmarksPage: isBookmarksUrl(this.currentUrl),
+      scanning: this.isScrolling,
+      importing: this.plugin.importing,
+      selectionOpen: this.selectionModalOpen,
+    });
+  }
+
+  async runScheduledSync(): Promise<boolean> {
+    if (!this.canStartScheduledSync()) return false;
+
+    const ownerDocument = this.containerEl.ownerDocument;
+    const ownerWindow = ownerDocument.defaultView;
+    if (!ownerWindow) return false;
+    const cancelIfBackgrounded = () => {
+      if (!ownerDocument.hasFocus() || ownerDocument.visibilityState !== 'visible') this.cancelRequested = true;
+    };
+    const activeLeafRef = this.app.workspace.on('active-leaf-change', (leaf) => {
+      if (leaf?.view !== this) this.cancelRequested = true;
+    });
+    ownerWindow.addEventListener('blur', cancelIfBackgrounded);
+    ownerDocument.addEventListener('visibilitychange', cancelIfBackgrounded);
+    this.scheduledScanActive = true;
+    try {
+      await this.autoScrollAndExtract();
+      return true;
+    } finally {
+      this.scheduledScanActive = false;
+      ownerWindow.removeEventListener('blur', cancelIfBackgrounded);
+      ownerDocument.removeEventListener('visibilitychange', cancelIfBackgrounded);
+      this.app.workspace.offref(activeLeafRef);
+    }
+  }
+
   // Field-by-field merge: keep longest text, prefer non-empty for other fields.
   // Returns true only when the tweet is newly added (used to count "new this iteration").
   private mergeBookmark(tweet: Tweet): boolean {
@@ -1457,6 +1506,7 @@ export class XBookmarksView extends ItemView {
     const start = Date.now();
     while (Date.now() - start < 3000) {
       await new Promise(resolve => window.setTimeout(resolve, 100));
+      if (this.cancelRequested) return false;
       try {
         const val = await this.webview!.executeJavaScript('window.__newTweetsAppeared') as boolean;
         if (val) return true;
@@ -1480,6 +1530,14 @@ export class XBookmarksView extends ItemView {
     } catch {
       // webview may already be gone — silently ignore
     }
+  }
+
+  private async cancelCapture(overrideActiveThisRun: boolean): Promise<void> {
+    await this.cleanup();
+    this.cancelRequested = false;
+    this.isScrolling = false;
+    if (overrideActiveThisRun && this.syncFromLastCheckbox) this.syncFromLastCheckbox.checked = this.incrementalMode;
+    this.updateToolbar();
   }
 
   private async autoScrollAndExtract() {
@@ -1706,6 +1764,7 @@ export class XBookmarksView extends ItemView {
         const deadline = Date.now() + 20000;
         while (stableMs < 500 && Date.now() < deadline) {
           await new Promise(resolve => window.setTimeout(resolve, 200));
+          if (this.cancelRequested) break;
           try {
             const count = await this.webview.executeJavaScript(
               `document.querySelectorAll('article[data-testid="tweet"]').length`
@@ -1719,10 +1778,22 @@ export class XBookmarksView extends ItemView {
           } catch { break; }
         }
       }
+      if (this.cancelRequested) {
+        await this.cleanup();
+        this.cancelRequested = false;
+        this.isScrolling = false;
+        if (overrideActiveThisRun && this.syncFromLastCheckbox) this.syncFromLastCheckbox.checked = this.incrementalMode;
+        this.updateToolbar();
+        return;
+      }
 
       // Pre-loop capture: grab tweets already in the stable initial DOM.
       // Observer is already running so anything added during/after this is also caught.
       const preResult = await this.webview.executeJavaScript(this.getExtractionScript()) as ExtractionResult;
+      if (this.cancelRequested) {
+        await this.cancelCapture(overrideActiveThisRun);
+        return;
+      }
       if (preResult && preResult.success && preResult.data) {
         for (const tweet of preResult.data) {
           this.mergeBookmark(tweet);
@@ -1784,6 +1855,8 @@ export class XBookmarksView extends ItemView {
           // 'fallback': the walk failed — carry on scrolling with what was collected so far.
         }
 
+        if (this.cancelRequested) continue;
+
         // Reset flag before scroll so observer detects only new changes
         await this.webview.executeJavaScript('window.__newTweetsAppeared = false');
 
@@ -1809,13 +1882,16 @@ export class XBookmarksView extends ItemView {
         // Wait for new tweets or timeout, then an extra settling delay so the
         // full batch (not just the first tweet) finishes rendering before we extract
         await this.pollFlag();
+        if (this.cancelRequested) continue;
         await new Promise(resolve => window.setTimeout(resolve, 500));
+        if (this.cancelRequested) continue;
 
         // Primary: merge tweets captured by the observer the instant they entered the DOM
         // (immune to virtual-list unmounting that can happen before DOM extraction runs)
         const observerResult = await this.webview.executeJavaScript(
           '(function(){ return { success: true, data: Object.values(window.__xbsCollected || {}) }; })()'
         ) as ExtractionResult;
+        if (this.cancelRequested) continue;
         if (observerResult && observerResult.success && observerResult.data) {
           for (const tweet of observerResult.data) {
             if (this.mergeBookmark(tweet)) newThisIteration++;
@@ -1828,6 +1904,7 @@ export class XBookmarksView extends ItemView {
         const apiJson = await this.webview.executeJavaScript(
           '(function(){ try { return JSON.stringify(window.__xbsBookmarkTweets ? window.__xbsBookmarkTweets() : []); } catch(e) { return "[]"; } })()'
         ) as string;
+        if (this.cancelRequested) continue;
         const apiResult = (apiJson ? JSON.parse(apiJson) : []) as Tweet[];
         for (const tweet of apiResult) {
           if (this.mergeBookmark(tweet)) newThisIteration++;
@@ -1836,6 +1913,7 @@ export class XBookmarksView extends ItemView {
         // Fallback: DOM extraction catches tweets without a /status/ URL (no stable id)
         // and any that the observer may have missed
         const result = await this.webview.executeJavaScript(this.getExtractionScript()) as ExtractionResult;
+        if (this.cancelRequested) continue;
         if (result && result.success && result.data) {
           for (const tweet of result.data) {
             if (this.mergeBookmark(tweet)) newThisIteration++;
@@ -1878,7 +1956,9 @@ export class XBookmarksView extends ItemView {
         // X served a page with zero tweet entries — it has no more bookmarks. Stop now instead of
         // burning the remaining no-new iterations (~3.5s each) waiting for a timeout it already
         // answered. Coverage is also proven by this, which finalizeCapture records.
-        if (await this.sawEndOfList()) break;
+        const reachedEnd = await this.sawEndOfList();
+        if (this.cancelRequested) continue;
+        if (reachedEnd) break;
 
         if (noNewCount >= 5 || iterationCount >= 500) {
           break;
@@ -1896,6 +1976,10 @@ export class XBookmarksView extends ItemView {
             });
           } catch(e) { return '{"observer":[],"api":[]}'; }
         })()`) as string;
+        if (this.cancelRequested) {
+          await this.cancelCapture(overrideActiveThisRun);
+          return;
+        }
         const finalSources = (finalJson ? JSON.parse(finalJson) : { observer: [], api: [] }) as { observer: Tweet[]; api: Tweet[] };
         if (finalSources) {
           for (const tweet of [...(finalSources.observer || []), ...(finalSources.api || [])]) {
@@ -1903,6 +1987,11 @@ export class XBookmarksView extends ItemView {
           }
         }
       } catch { /* webview may be gone */ }
+
+      if (this.cancelRequested) {
+        await this.cancelCapture(overrideActiveThisRun);
+        return;
+      }
 
       await this.finalizeCapture(overrideActiveThisRun, fullScanOverride);
 
@@ -1942,7 +2031,7 @@ export class XBookmarksView extends ItemView {
     // Cancelled during a recovery pass (each checks cancelRequested) → abort without presenting,
     // matching the scroll-loop cancel: a cancel discards the run. Leave forceFullScanOnNextSync set
     // so the next attempt retries it.
-    if (this.cancelRequested) {
+    if (this.cancelRequested || (this.scheduledScanActive && !isBookmarksUrl(this.currentUrl))) {
       this.cancelRequested = false;
       this.isScrolling = false;
       if (overrideActiveThisRun && this.syncFromLastCheckbox) this.syncFromLastCheckbox.checked = this.incrementalMode;
@@ -1950,9 +2039,7 @@ export class XBookmarksView extends ItemView {
       return;
     }
 
-    this.isScrolling = false;
     if (overrideActiveThisRun && this.syncFromLastCheckbox) this.syncFromLastCheckbox.checked = this.incrementalMode;
-    this.updateToolbar();
 
     // Record whether the waterline shortcut is safe for the next sync. Three cases:
     //   reachedEnd            → proven: X served a zero-entry page, so nothing lies below.
@@ -1983,12 +2070,15 @@ export class XBookmarksView extends ItemView {
       console.warn(`[x-bookmarks] end of bookmark list not confirmed (sawTimelineData=${sawTimelineData}, reachedEnd=${reachedEnd}, stoppedAtWaterline=${this.stoppedAtWaterline}, capture=${this.captureSummary}) — the next sync will run a full scan.`);
     }
 
-    // Consume the one-shot full-scan flag now that capture reached the end.
-    // Cancel/navigate-away paths return early and leave the flag set so the next attempt retries.
-    if (fullScanOverride) {
-      this.plugin.settings.forceFullScanOnNextSync = false;
-    }
+    // Persist coverage first. Keep the one-shot full-scan flag until the user can review results;
+    // cancelling while this async save or the modal preparation runs must not consume the retry.
     await this.plugin.saveSettings();
+    if (this.cancelRequested || (this.scheduledScanActive && !isBookmarksUrl(this.currentUrl))) {
+      this.cancelRequested = false;
+      this.isScrolling = false;
+      this.updateToolbar();
+      return;
+    }
 
     // Say so when the run could not confirm it read the whole list. Without this the user is told
     // "no new bookmarks" — which reads as "you're up to date" — after a capture that may have seen
@@ -2000,6 +2090,12 @@ export class XBookmarksView extends ItemView {
     // No timeline data and no tweets is a failed read, not an empty list. Saying "no bookmarks found"
     // is what made X's page rewrite look like the user's list had vanished.
     if (this.collectedBookmarks.size === 0) {
+      if (fullScanOverride) {
+        this.plugin.settings.forceFullScanOnNextSync = false;
+        await this.plugin.saveSettings();
+      }
+      this.isScrolling = false;
+      this.updateToolbar();
       new Notice(sawTimelineData
         ? 'No bookmarks found.'
         : 'Could not read any bookmarks from X. If your list isn\'t empty, X may have changed its page — see the developer console for details.', 8000);
@@ -2027,7 +2123,15 @@ export class XBookmarksView extends ItemView {
     // Yield so the "Preparing…" text actually paints before the modal's synchronous
     // DOM build (300+ items) takes the main thread again.
     await new Promise(resolve => window.setTimeout(resolve, 16));
+    if (this.cancelRequested || (this.scheduledScanActive && !isBookmarksUrl(this.currentUrl))) {
+      this.cancelRequested = false;
+      this.isScrolling = false;
+      this.updateToolbar();
+      return;
+    }
 
+    this.isScrolling = false;
+    this.updateToolbar();
     const modal = new BookmarkSelectionModal(
       this.app,
       this.plugin,
@@ -2048,7 +2152,15 @@ export class XBookmarksView extends ItemView {
       this.plugin.settings.syncFromLast = importedAll;
       void this.plugin.saveSettings();
     };
-    modal.onDidClose = () => { this.updateToolbar(); };
+    this.selectionModalOpen = true;
+    modal.onDidClose = () => {
+      this.selectionModalOpen = false;
+      this.updateToolbar();
+    };
+    if (fullScanOverride) {
+      this.plugin.settings.forceFullScanOnNextSync = false;
+      void this.plugin.saveSettings();
+    }
     modal.open();
   }
 
