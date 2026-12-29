@@ -1532,6 +1532,14 @@ export class XBookmarksView extends ItemView {
     }
   }
 
+  private async cancelCapture(overrideActiveThisRun: boolean): Promise<void> {
+    await this.cleanup();
+    this.cancelRequested = false;
+    this.isScrolling = false;
+    if (overrideActiveThisRun && this.syncFromLastCheckbox) this.syncFromLastCheckbox.checked = this.incrementalMode;
+    this.updateToolbar();
+  }
+
   private async autoScrollAndExtract() {
     if (this.plugin.importing) {
       new Notice('Still saving the previous import — try again when it finishes.');
@@ -1782,6 +1790,10 @@ export class XBookmarksView extends ItemView {
       // Pre-loop capture: grab tweets already in the stable initial DOM.
       // Observer is already running so anything added during/after this is also caught.
       const preResult = await this.webview.executeJavaScript(this.getExtractionScript()) as ExtractionResult;
+      if (this.cancelRequested) {
+        await this.cancelCapture(overrideActiveThisRun);
+        return;
+      }
       if (preResult && preResult.success && preResult.data) {
         for (const tweet of preResult.data) {
           this.mergeBookmark(tweet);
@@ -1843,6 +1855,8 @@ export class XBookmarksView extends ItemView {
           // 'fallback': the walk failed — carry on scrolling with what was collected so far.
         }
 
+        if (this.cancelRequested) continue;
+
         // Reset flag before scroll so observer detects only new changes
         await this.webview.executeJavaScript('window.__newTweetsAppeared = false');
 
@@ -1877,6 +1891,7 @@ export class XBookmarksView extends ItemView {
         const observerResult = await this.webview.executeJavaScript(
           '(function(){ return { success: true, data: Object.values(window.__xbsCollected || {}) }; })()'
         ) as ExtractionResult;
+        if (this.cancelRequested) continue;
         if (observerResult && observerResult.success && observerResult.data) {
           for (const tweet of observerResult.data) {
             if (this.mergeBookmark(tweet)) newThisIteration++;
@@ -1889,6 +1904,7 @@ export class XBookmarksView extends ItemView {
         const apiJson = await this.webview.executeJavaScript(
           '(function(){ try { return JSON.stringify(window.__xbsBookmarkTweets ? window.__xbsBookmarkTweets() : []); } catch(e) { return "[]"; } })()'
         ) as string;
+        if (this.cancelRequested) continue;
         const apiResult = (apiJson ? JSON.parse(apiJson) : []) as Tweet[];
         for (const tweet of apiResult) {
           if (this.mergeBookmark(tweet)) newThisIteration++;
@@ -1897,6 +1913,7 @@ export class XBookmarksView extends ItemView {
         // Fallback: DOM extraction catches tweets without a /status/ URL (no stable id)
         // and any that the observer may have missed
         const result = await this.webview.executeJavaScript(this.getExtractionScript()) as ExtractionResult;
+        if (this.cancelRequested) continue;
         if (result && result.success && result.data) {
           for (const tweet of result.data) {
             if (this.mergeBookmark(tweet)) newThisIteration++;
@@ -1939,7 +1956,9 @@ export class XBookmarksView extends ItemView {
         // X served a page with zero tweet entries — it has no more bookmarks. Stop now instead of
         // burning the remaining no-new iterations (~3.5s each) waiting for a timeout it already
         // answered. Coverage is also proven by this, which finalizeCapture records.
-        if (await this.sawEndOfList()) break;
+        const reachedEnd = await this.sawEndOfList();
+        if (this.cancelRequested) continue;
+        if (reachedEnd) break;
 
         if (noNewCount >= 5 || iterationCount >= 500) {
           break;
@@ -1957,6 +1976,10 @@ export class XBookmarksView extends ItemView {
             });
           } catch(e) { return '{"observer":[],"api":[]}'; }
         })()`) as string;
+        if (this.cancelRequested) {
+          await this.cancelCapture(overrideActiveThisRun);
+          return;
+        }
         const finalSources = (finalJson ? JSON.parse(finalJson) : { observer: [], api: [] }) as { observer: Tweet[]; api: Tweet[] };
         if (finalSources) {
           for (const tweet of [...(finalSources.observer || []), ...(finalSources.api || [])]) {
@@ -1964,6 +1987,11 @@ export class XBookmarksView extends ItemView {
           }
         }
       } catch { /* webview may be gone */ }
+
+      if (this.cancelRequested) {
+        await this.cancelCapture(overrideActiveThisRun);
+        return;
+      }
 
       await this.finalizeCapture(overrideActiveThisRun, fullScanOverride);
 
@@ -2042,11 +2070,8 @@ export class XBookmarksView extends ItemView {
       console.warn(`[x-bookmarks] end of bookmark list not confirmed (sawTimelineData=${sawTimelineData}, reachedEnd=${reachedEnd}, stoppedAtWaterline=${this.stoppedAtWaterline}, capture=${this.captureSummary}) — the next sync will run a full scan.`);
     }
 
-    // Consume the one-shot full-scan flag now that capture reached the end.
-    // Cancel/navigate-away paths return early and leave the flag set so the next attempt retries.
-    if (fullScanOverride) {
-      this.plugin.settings.forceFullScanOnNextSync = false;
-    }
+    // Persist coverage first. Keep the one-shot full-scan flag until the user can review results;
+    // cancelling while this async save or the modal preparation runs must not consume the retry.
     await this.plugin.saveSettings();
     if (this.cancelRequested || (this.scheduledScanActive && !isBookmarksUrl(this.currentUrl))) {
       this.cancelRequested = false;
@@ -2065,6 +2090,10 @@ export class XBookmarksView extends ItemView {
     // No timeline data and no tweets is a failed read, not an empty list. Saying "no bookmarks found"
     // is what made X's page rewrite look like the user's list had vanished.
     if (this.collectedBookmarks.size === 0) {
+      if (fullScanOverride) {
+        this.plugin.settings.forceFullScanOnNextSync = false;
+        await this.plugin.saveSettings();
+      }
       this.isScrolling = false;
       this.updateToolbar();
       new Notice(sawTimelineData
@@ -2128,6 +2157,10 @@ export class XBookmarksView extends ItemView {
       this.selectionModalOpen = false;
       this.updateToolbar();
     };
+    if (fullScanOverride) {
+      this.plugin.settings.forceFullScanOnNextSync = false;
+      void this.plugin.saveSettings();
+    }
     modal.open();
   }
 
